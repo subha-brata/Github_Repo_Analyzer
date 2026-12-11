@@ -1,67 +1,82 @@
-class User{
-   constructor(id, name, url, repos_url){
-       this.id = id;
-       this.name = name;
-       this.url = url;
-       this.repos_url = repos_url;
-   }  
-} 
+import { githubFetch } from "./client.js";
 
-var userObject = null;
+const AUTH_USER_URL = "https://api.github.com/user";
+const AUTH_USER_REPOS_URL = "https://api.github.com/user/repos?per_page=100";
 
-const validateUrl = (url)=>{
-    return url.startsWith("https://api.github.com");
-}
-
-//user realted
-const createNewUser = async (url) =>{
-    try{
-        const response = await fetch(url);
-        const userDetails = await response.json();
-        userObject = new User(userDetails.id, userDetails.name, userDetails.url, userDetails.repos_url);
-        console.log(`New User created. id: ${userObject.id} name: ${userObject.name}`);
-        setNewUserinDB(userObject);
-        return userObject;
-    }catch(e){
-        return e;
+class User {
+    constructor(id, login, name, url, repos_url, html_url) {
+        this.id = id;
+        this.login = login;
+        this.name = name;
+        this.url = url;
+        this.repos_url = repos_url;
+        this.html_url = html_url;
     }
 }
 
-const setNewUserinDB = (user)=>{
-    console.log("setNewUserinDB");
-}
+let userObject = null;
 
-const getUserFromDB = async (id)=>{
+const validateUrl = (url) => {
+    return typeof url === "string" && url.startsWith("https://api.github.com");
+};
+
+const createNewUser = async (url = AUTH_USER_URL, { token } = {}) => {
+    const userDetails = await githubFetch(url, { token });
+    if (!userDetails || !userDetails.id) {
+        throw new Error("User could not be fetched");
+    }
+
+    userObject = new User(
+        userDetails.id,
+        userDetails.login,
+        userDetails.name || userDetails.login,
+        userDetails.url,
+        url === AUTH_USER_URL ? AUTH_USER_REPOS_URL : userDetails.repos_url,
+        userDetails.html_url
+    );
+
+    setNewUserinDB(userObject);
+    return userObject;
+};
+
+const setNewUserinDB = (user) => {
+    console.log("setNewUserinDB", user.id, user.login);
+};
+
+const getUserFromDB = async (id) => {
     // get the user id from db
     // if not present create new user
     // and store it into db
-    return null; 
-}
+    return null;
+};
 
-//repo Details
-const getRepoList = async ()=>{
-    try{
-        const response = await fetch(userObject.repos_url);
-        const repoList = await response.json();
-        const formattedRepoList = repoList.map(repo => ({
-            id: repo.id,
-            name: repo.name,
-            repoUrl: repo.url,
-            languages: repo.languages_url,
-            commits: repo.commits_url.split("{")[0],
-            issues: repo.issues_url.split("{")[0],
-            pullRequests: repo.pulls_url.split("{")[0],
-            defaultBranch: repo.default_branch,
-            branches: repo.branches_url.split("{")[0],
-            tree: repo.trees_url.split("{")[0]
-        }));
-        return formattedRepoList;
-    }catch(e){
-        return e;
+const getRepoList = async (user = userObject, { token } = {}) => {
+    if (!user?.repos_url) {
+        throw new Error("User repositories URL is unavailable");
     }
-}
+
+    const repoList = await githubFetch(user.repos_url, { token });
+    if (!Array.isArray(repoList) || repoList.length === 0) {
+        throw new Error("Repo List is Empty");
+    }
+
+    return repoList.map((repo) => ({
+        id: repo.id,
+        name: repo.name,
+        private: repo.private,
+        repoUrl: repo.url,
+        languages: repo.languages_url,
+        commits: repo.commits_url.split("{")[0],
+        issues: repo.issues_url.split("{")[0],
+        pullRequests: repo.pulls_url.split("{")[0],
+        defaultBranch: repo.default_branch,
+        branches: repo.branches_url.split("{")[0],
+        tree: repo.trees_url.split("{")[0]
+    }));
+};
 
 export {
+    AUTH_USER_URL,
     createNewUser,
     getUserFromDB,
     validateUrl,

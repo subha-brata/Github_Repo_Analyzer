@@ -1,4 +1,5 @@
-// 
+import { githubFetch } from "./client.js";
+
 class Repository {
     constructor(
         id,
@@ -11,7 +12,6 @@ class Repository {
         languages,
         tree
     ) {
-        // Basic repository information
         this.id = id;
         this.name = name;
         this.defaultBranch = defaultBranch;
@@ -35,47 +35,25 @@ class Repository {
     }
 
     async getBranchList() {
-        const response = await fetch(this.branches);
-
-        if (!response.ok) {
-            throw new Error(
-                `Failed to fetch branches: ${response.status}`
-            );
-        }
-
-        this.branchList = await response.json();
-        
+        this.branchList = await githubFetch(this.branches);
         return this.branchList;
     }
 
     async getCommitList() {
-        const response = await fetch(this.commits);
-
-        if (!response.ok) {
-            throw new Error(
-                `Failed to fetch commits: ${response.status}`
-            );
-        }
-        const data= await response.json();
+        const data = await githubFetch(this.commits);
         this.commitList = data.map((commit) => {
-          return (
-               commit.sha,
-               commit.sha_url);
-
+          return {
+               sha:commit.sha,
+               url:commit.url,
+               message:commit.commit.message,
+               auhor:commit.commit.author,
+          };
         });
         return this.commitList;
     }
 
     async getIssueList() {
-        const response = await fetch(this.issues);
-
-        if (!response.ok) {
-            throw new Error(
-                `Failed to fetch issues: ${response.status}`
-            );
-        }
-
-        const data = await response.json();
+        const data = await githubFetch(this.issues);
         this.issueList = data.filter(
             issue => !issue.pull_request
         );
@@ -84,22 +62,11 @@ class Repository {
     }
 
     async getPullRequestList() {
-        const response = await fetch(this.pullRequests);
-
-        if (!response.ok) {
-            throw new Error(
-                `Failed to fetch pull requests: ${response.status}`
-            );
-        }
-
-        this.pullRequestList = await response.json();
-
+        this.pullRequestList = await githubFetch(this.pullRequests);
         return this.pullRequestList;
     }
 
     async getMergeList() {
-        // GitHub's pull request API returns merged_at.
-        // Filter only the PRs that have actually been merged.
 
         if (this.pullRequestList.length === 0) {
             await this.getPullRequestList();
@@ -113,16 +80,7 @@ class Repository {
     }
 
     async getLanguagesList() {
-        const response = await fetch(this.languages);
-
-        if (!response.ok) {
-            throw new Error(
-                `Failed to fetch languages: ${response.status}`
-            );
-        }
-
-        this.languagesList = await response.json();
-
+        this.languagesList = await githubFetch(this.languages);
         return this.languagesList;
     }
 
@@ -130,17 +88,9 @@ class Repository {
         const url =
             `${this.tree}/${this.defaultBranch}?recursive=1`;
 
-        const response = await fetch(url);
+        const data = await githubFetch(url);
 
-        if (!response.ok) {
-            throw new Error(
-                `Failed to fetch repository structure: ${response.status}`
-            );
-        }
-
-        const data = await response.json();
-
-        this.folderStructure = data.tree.map(item => ({
+        this.folderStructure = (data.tree || []).map(item => ({
             path: item.path,
             type: item.type === "tree" ? "folder" : "file"
         }));
@@ -195,7 +145,6 @@ const getRepobyId = (repoList, id) => {
         return null;
     }
 };
-
 
 export {
     getRepobyId
