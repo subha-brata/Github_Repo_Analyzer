@@ -1,10 +1,24 @@
 import { GoogleGenAI } from "@google/genai";
+import { createHash } from "node:crypto";
 
 const DEFAULT_MODEL = process.env.GEMINI_MODEL || "gemini-4-hydrogen";
-const DEFAULT_THINKING_LEVEL = process.env.GEMINI_THINKING_LEVEL || "low";
 const PLACEHOLDER_KEYS = new Set(["", "your_gemini_api_key_here", "dummy", "changeme"]);
-const MAX_DIFF_CHARS_PER_COMMIT = 3000;
-const MAX_TOTAL_DIFF_CHARS = 24000;
+
+// Tuning knobs (override via env if needed)
+const MAX_DIFF_CHARS_PER_COMMIT = 6000;
+const BATCH_DIFF_BUDGET = Number(process.env.SUMMARY_BATCH_DIFF_BUDGET) || 24000; // total diff chars per request
+const BATCH_SIZE = Number(process.env.SUMMARY_BATCH_SIZE) || 8;                   // commits per request
+const CONCURRENCY = Number(process.env.SUMMARY_CONCURRENCY) || 4;                 // parallel requests
+const REQUEST_TIMEOUT_MS = Number(process.env.SUMMARY_TIMEOUT_MS) || 45000;
+const MAX_ATTEMPTS = 3;
+const CACHE_MAX_ENTRIES = 100;
+
+const SYSTEM_INSTRUCTION =
+    "You are a senior software engineer reviewing GitHub repository activity. " +
+    "Given structured repository metadata, commit history, changed files ([filename, status, additions, deletions]), " +
+    "and cleaned diffs, produce a clear, accurate overall summary of the changes and a concise description for each commit. " +
+    "Base your descriptions strictly on the provided commit messages, file changes, and diffs. " +
+    "Ensure every commit hash in the input appears in your commits array.";
 
 const SUMMARY_RESPONSE_SCHEMA = {
     type: "object",
@@ -47,8 +61,15 @@ const SUMMARY_RESPONSE_SCHEMA = {
     required: ["overallSummary", "keyThemes", "commits"]
 };
 
+// ---------------------------------------------------------------------------
+// Client (created once, reused)
+// ---------------------------------------------------------------------------
+
+let cachedClient = null;
+let cachedKey = null;
+
 /**
- * Validates GEMINI_API_KEY and creates a GoogleGenAI client instance.
+ * Validates GEMINI_API_KEY and creates (or reuses) a GoogleGenAI client instance.
  */
 export function createGeminiClient() {
     const apiKey = (process.env.GEMINI_API_KEY || "").trim();
@@ -57,67 +78,242 @@ export function createGeminiClient() {
             "GEMINI_API_KEY is not configured. Please set a valid Gemini API key in your .env file."
         );
     }
-    return new GoogleGenAI({ apiKey });
+    if (!cachedClient || cachedKey !== apiKey) {
+        cachedClient = new GoogleGenAI({ apiKey });
+        cachedKey = apiKey;
+    }
+    return cachedClient;
 }
 
-function prepareCommitsForPrompt(commits) {
-    let remainingBudget = MAX_TOTAL_DIFF_CHARS;
+// ---------------------------------------------------------------------------
+// Small in-memory cache so repeated requests for the same commits are instant
+// ---------------------------------------------------------------------------
 
-    return commits.map((commit) => {
-        const joinedDiff = Array.isArray(commit.diff) ? commit.diff.join("\n---\n") : "";
-        const allowed = Math.min(MAX_DIFF_CHARS_PER_COMMIT, Math.max(remainingBudget, 0));
-        const truncatedDiff =
-            allowed === 0
-                ? ""
-                : joinedDiff.length > allowed
-                  ? `${joinedDiff.slice(0, allowed)}\n...[diff truncated]`
-                  : joinedDiff;
+const resultCache = new Map();
 
-        remainingBudget = Math.max(0, remainingBudget - truncatedDiff.length);
+function cacheGet(key) {
+    if (!resultCache.has(key)) return undefined;
+    const value = resultCache.get(key);
+    // refresh recency
+    resultCache.delete(key);
+    resultCache.set(key, value);
+    return value;
+}
 
-        return {
-            h: commit.h,
-            d: commit.d,
-            a: commit.a,
-            m: commit.m,
-            f: commit.f,
-            ...(truncatedDiff ? { diff: truncatedDiff } : {})
-        };
+function cacheSet(key, value) {
+    resultCache.set(key, value);
+    if (resultCache.size > CACHE_MAX_ENTRIES) {
+        resultCache.delete(resultCache.keys().next().value);
+    }
+}
+
+function hashKey(...parts) {
+    return createHash("sha1").update(parts.join("\u0000")).digest("hex");
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function withTimeout(promise, ms, label) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
     });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
-function formatElapsed(ms) {
-    return `${(ms / 1000).toFixed(1)}s`;
+function isRetryable(err) {
+    const status = err?.status ?? err?.code ?? err?.response?.status;
+    if (status === 429 || (typeof status === "number" && status >= 500)) return true;
+    const msg = String(err?.message || "").toLowerCase();
+    return (
+        msg.includes("timed out") ||
+        msg.includes("econnreset") ||
+        msg.includes("etimedout") ||
+        msg.includes("fetch failed") ||
+        msg.includes("overloaded") ||
+        msg.includes("failed to parse") ||
+        msg.includes("empty response")
+    );
 }
 
-function writeTerminalStatus(message) {
-    if (process.stdout.isTTY) {
-        process.stdout.write(`\r\x1b[K${message}`);
-    } else {
-        console.log(message);
+async function withRetry(fn, attempts = MAX_ATTEMPTS) {
+    let lastErr;
+    for (let i = 0; i < attempts; i++) {
+        try {
+            return await fn();
+        } catch (err) {
+            lastErr = err;
+            if (i === attempts - 1 || !isRetryable(err)) break;
+            await sleep(500 * 2 ** i + Math.random() * 250);
+        }
     }
+    throw lastErr;
 }
 
-function finishTerminalStatus(message) {
-    if (process.stdout.isTTY) {
-        process.stdout.write(`\r\x1b[K${message}\n`);
-    } else {
-        console.log(message);
-    }
+/** Runs async tasks with a concurrency limit, preserving result order. */
+async function mapWithConcurrency(items, limit, worker) {
+    const results = new Array(items.length);
+    let next = 0;
+    const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+        while (true) {
+            const index = next++;
+            if (index >= items.length) return;
+            results[index] = await worker(items[index], index);
+        }
+    });
+    await Promise.all(runners);
+    return results;
+}
+
+function chunk(array, size) {
+    const out = [];
+    for (let i = 0; i < array.length; i += size) out.push(array.slice(i, i + size));
+    return out;
 }
 
 /**
- * Summarizes repository commits and overall changes using the Gemini Interactions API (streaming).
+ * Builds a compact diff string within `budget` characters. Truncates per file chunk
+ * so every changed file gets some coverage instead of the first file eating the budget.
+ */
+function buildDiff(diffParts, budget) {
+    if (!Array.isArray(diffParts) || diffParts.length === 0 || budget <= 0) return "";
+    const perPart = Math.max(200, Math.floor(budget / diffParts.length));
+    let out = "";
+    for (const part of diffParts) {
+        if (typeof part !== "string" || !part) continue;
+        const piece = part.length > perPart ? `${part.slice(0, perPart)}\n...[truncated]` : part;
+        if (out.length + piece.length + 5 > budget) {
+            out += "\n---\n...[diff truncated]";
+            break;
+        }
+        out += out ? `\n---\n${piece}` : piece;
+    }
+    return out;
+}
+
+function prepareCommitsForPrompt(commits) {
+    const perCommitBudget = Math.min(
+        MAX_DIFF_CHARS_PER_COMMIT,
+        Math.floor(BATCH_DIFF_BUDGET / Math.max(commits.length, 1))
+    );
+    return commits.map((commit) => ({
+        h: commit.h,
+        d: commit.d,
+        a: commit.a,
+        m: commit.m,
+        f: commit.f,
+        diff: buildDiff(commit.diff, perCommitBudget)
+    }));
+}
+
+// ---------------------------------------------------------------------------
+// Gemini calls
+// ---------------------------------------------------------------------------
+
+async function summarizeBatch(ai, model, repository, batchCommits) {
+    const promptPayload = JSON.stringify({
+        repository,
+        commits: prepareCommitsForPrompt(batchCommits)
+    });
+
+    const cacheKey = hashKey(model, SYSTEM_INSTRUCTION, promptPayload);
+    const cached = cacheGet(cacheKey);
+    if (cached) return cached;
+
+    const parsed = await withRetry(async () => {
+        const interaction = await withTimeout(
+            ai.interactions.create({
+                model,
+                system_instruction: SYSTEM_INSTRUCTION,
+                input: promptPayload,
+                generation_config: { temperature: 0.2 },
+                response_format: {
+                    type: "text",
+                    mime_type: "application/json",
+                    schema: SUMMARY_RESPONSE_SCHEMA
+                }
+            }),
+            REQUEST_TIMEOUT_MS,
+            "Gemini request"
+        );
+
+        const rawText = interaction.output_text;
+        if (!rawText) throw new Error("Gemini API returned an empty response.");
+
+        try {
+            return JSON.parse(rawText);
+        } catch (err) {
+            throw new Error(`Failed to parse structured JSON from Gemini response: ${err.message}`);
+        }
+    });
+
+    cacheSet(cacheKey, parsed);
+    return parsed;
+}
+
+/** Merges several batch summaries into one overall summary (cheap text-only call). */
+async function mergeOverallSummaries(ai, model, batchResults) {
+    const fallback = batchResults.map((r) => r.overallSummary).filter(Boolean).join(" ");
+    try {
+        const input = JSON.stringify(
+            batchResults.map((r) => ({ summary: r.overallSummary, themes: r.keyThemes }))
+        );
+        const interaction = await withRetry(() =>
+            withTimeout(
+                ai.interactions.create({
+                    model,
+                    system_instruction:
+                        "Combine these partial summaries of consecutive commit batches into ONE concise overall " +
+                        "summary (3-5 sentences) of what changed in the repository. Output plain text only.",
+                    input,
+                    generation_config: { temperature: 0.2 }
+                }),
+                REQUEST_TIMEOUT_MS,
+                "Gemini merge request"
+            )
+        );
+        return interaction.output_text?.trim() || fallback;
+    } catch {
+        return fallback; // never fail the whole job over the merge step
+    }
+}
+
+function dedupeThemes(themes) {
+    const seen = new Set();
+    const out = [];
+    for (const theme of themes) {
+        if (typeof theme !== "string") continue;
+        const key = theme.trim().toLowerCase();
+        if (key && !seen.has(key)) {
+            seen.add(key);
+            out.push(theme.trim());
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/**
+ * Summarizes repository commits and overall changes using the Gemini Interactions API.
+ * Large commit lists are split into batches that run in parallel.
  *
  * @param {object} params
  * @param {object} params.repository - Repository metadata (name, defaultBranch, languages, folderStructure).
  * @param {Array<object>} params.commits - Structured commits from formatCommitList.
  * @param {object} [params.options]
  * @param {boolean} [params.options.includeDiff=false] - Whether to include raw diffs in returned commit entries.
+ * @param {(p: {completed: number, total: number}) => void} [params.options.onProgress] - Called as each batch finishes.
  * @returns {Promise<object>} Structured summary with overallSummary, keyThemes, and annotated commits.
  */
 export async function summarizeRepoChanges({ repository, commits, options = {} }) {
-    const { includeDiff = false } = options;
+    const { includeDiff = false, onProgress } = options;
 
     if (!Array.isArray(commits) || commits.length === 0) {
         return {
@@ -130,112 +326,27 @@ export async function summarizeRepoChanges({ repository, commits, options = {} }
 
     const ai = createGeminiClient();
     const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
-    const thinkingLevel = process.env.GEMINI_THINKING_LEVEL || DEFAULT_THINKING_LEVEL;
 
-    const compactRepo = {
-        name: repository.name,
-        defaultBranch: repository.defaultBranch,
-        languages: repository.languages,
-        folderStructure: repository.folderStructure
-    };
+    const batches = chunk(commits, BATCH_SIZE);
+    let completed = 0;
 
-    const promptInput = JSON.stringify({
-        repository: compactRepo,
-        commits: prepareCommitsForPrompt(commits)
-    });
-
-    const payloadKb = (Buffer.byteLength(promptInput, "utf8") / 1024).toFixed(1);
-    const startTime = Date.now();
-    console.log(
-        `[summary] Analyzing ${commits.length} commits (${payloadKb} KB) with ${model} (thinking: ${thinkingLevel})...`
-    );
-
-    let phase = "Waiting for model";
-    let charsReceived = 0;
-    let totalUsage = null;
-    let rawText = "";
-
-    const ticker = process.stdout.isTTY
-        ? setInterval(() => {
-              const suffix = charsReceived > 0 ? ` | ${charsReceived} chars` : "";
-              writeTerminalStatus(`[summary] ${phase}... ${formatElapsed(Date.now() - startTime)}${suffix}`);
-          }, 250)
-        : null;
-
-    try {
-        const stream = await ai.interactions.create({
-            model,
-            stream: true,
-            system_instruction:
-                "You are a senior software engineer reviewing GitHub repository activity. " +
-                "Given structured repository metadata, commit history, changed files ([filename, status, additions, deletions]), " +
-                "and cleaned diffs, produce a clear, accurate overall summary of the changes and a concise description for each commit. " +
-                "Base your descriptions strictly on the provided commit messages, file changes, and diffs. " +
-                "Ensure every commit hash in the input appears in your commits array.",
-            input: promptInput,
-            generation_config: {
-                temperature: 0.2,
-                thinking_level: thinkingLevel
-            },
-            response_format: {
-                type: "text",
-                mime_type: "application/json",
-                schema: SUMMARY_RESPONSE_SCHEMA
-            }
-        });
-
-        for await (const event of stream) {
-            if (event.metadata?.total_usage) {
-                totalUsage = event.metadata.total_usage;
-            }
-
-            if (event.event_type === "step.delta") {
-                if (event.delta?.type === "thought_summary") {
-                    phase = "Thinking";
-                } else if (event.delta?.type === "text" && event.delta.text) {
-                    if (charsReceived === 0) {
-                        phase = "Streaming response";
-                        if (!process.stdout.isTTY) {
-                            console.log(`[summary] Streaming response (${formatElapsed(Date.now() - startTime)})...`);
-                        }
-                    }
-                    rawText += event.delta.text;
-                    charsReceived = rawText.length;
-                }
-            } else if (event.event_type === "interaction.completed") {
-                if (!rawText && event.interaction?.output_text) {
-                    rawText = event.interaction.output_text;
-                    charsReceived = rawText.length;
-                }
-                if (event.interaction?.usage) {
-                    totalUsage = event.interaction.usage;
-                }
-            } else if (event.event_type === "error") {
-                throw new Error(event.error?.message || "Gemini streaming error");
+    const batchResults = await mapWithConcurrency(batches, CONCURRENCY, async (batch) => {
+        const result = await summarizeBatch(ai, model, repository, batch);
+        completed += 1;
+        if (typeof onProgress === "function") {
+            try {
+                onProgress({ completed, total: batches.length });
+            } catch {
+                /* progress callbacks must never break the job */
             }
         }
-    } finally {
-        if (ticker) clearInterval(ticker);
+        return result;
+    });
+
+    const llmByHash = new Map();
+    for (const result of batchResults) {
+        for (const entry of result.commits || []) llmByHash.set(entry.hash, entry);
     }
-
-    const elapsed = formatElapsed(Date.now() - startTime);
-    const usageNote = totalUsage?.total_tokens ? ` | ${totalUsage.total_tokens} tokens` : "";
-    finishTerminalStatus(`[summary] Completed in ${elapsed} (${charsReceived} chars${usageNote})`);
-
-    if (!rawText) {
-        throw new Error("Gemini API returned an empty response.");
-    }
-
-    let parsed;
-    try {
-        parsed = JSON.parse(rawText);
-    } catch (err) {
-        throw new Error(`Failed to parse structured JSON from Gemini response: ${err.message}`);
-    }
-
-    const llmByHash = new Map(
-        (parsed.commits || []).map((entry) => [entry.hash, entry])
-    );
 
     const enrichedCommits = commits.map((commit) => {
         const llmEntry = llmByHash.get(commit.h);
@@ -253,18 +364,20 @@ export async function summarizeRepoChanges({ repository, commits, options = {} }
                   }
                 : null
         };
-
-        if (includeDiff) {
-            baseCommit.diff = commit.diff;
-        }
+        if (includeDiff) baseCommit.diff = commit.diff;
         return baseCommit;
     });
+
+    const overallSummary =
+        batchResults.length === 1
+            ? batchResults[0].overallSummary || ""
+            : await mergeOverallSummaries(ai, model, batchResults);
 
     return {
         repository,
         model,
-        overallSummary: parsed.overallSummary || "",
-        keyThemes: Array.isArray(parsed.keyThemes) ? parsed.keyThemes : [],
+        overallSummary,
+        keyThemes: dedupeThemes(batchResults.flatMap((r) => (Array.isArray(r.keyThemes) ? r.keyThemes : []))),
         commits: enrichedCommits
     };
 }
