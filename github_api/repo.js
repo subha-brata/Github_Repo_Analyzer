@@ -39,8 +39,12 @@ class Repository {
         return this.branchList;
     }
 
-    async getCommitList() {
-        const data = await githubFetch(this.commits);
+    async getCommitList(limit) {
+        const url =
+            typeof limit === "number" && limit > 0
+                ? `${this.commits}?per_page=${limit}`
+                : this.commits;
+        const data = await githubFetch(url);
         this.commitList = data.map((commit) => {
           return {
                sha:commit.sha,
@@ -96,6 +100,16 @@ class Repository {
         }));
 
         return this.folderStructure;
+    }
+
+    async loadSummaryData(limit) {
+        await Promise.all([
+            this.getCommitList(limit),
+            this.getLanguagesList(),
+            this.getFolderStructure()
+        ]);
+
+        return this;
     }
 
     async loadAll() {

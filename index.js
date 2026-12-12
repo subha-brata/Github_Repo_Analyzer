@@ -18,7 +18,8 @@ let cachedSession = {
     cacheKey: null,
     user: null,
     repoList: null,
-    structure: null
+    structure: null,
+    summaries: new Map()
 };
 
 class HttpError extends Error {
@@ -46,6 +47,14 @@ function parseRepoId(rawId) {
     return id;
 }
 
+function writeInlineProgress(message) {
+    if (process.stdout.isTTY) {
+        process.stdout.write(`\r\x1b[K${message}`);
+    } else {
+        console.log(message);
+    }
+}
+
 async function ensureUserAndRepos(rawUrl, { forceRefresh = false } = {}) {
     const hasPat = Boolean(GITHUB_PAT && !GITHUB_PAT.toLowerCase().includes("your_"));
 
@@ -69,23 +78,58 @@ async function ensureUserAndRepos(rawUrl, { forceRefresh = false } = {}) {
         return cachedSession;
     }
 
+    const startedAt = Date.now();
+    console.log(`[user] Fetching user details and repository list (${hasPat ? "PAT" : "URL"})...`);
+
     const token = hasPat ? GITHUB_PAT : undefined;
     const user = await _user.createNewUser(targetUrl, { token });
     const repoList = await _user.getRepoList(user, { token });
-    cachedSession = { cacheKey, user, repoList };
+
+    cachedSession = {
+        cacheKey,
+        user,
+        repoList,
+        structure: null,
+        summaries: new Map()
+    };
+
+    console.log(
+        `[user] Loaded @${user.login || user.name} (${repoList.length} repositories) in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
+    );
     return cachedSession;
 }
 
 async function loadRepoStructure({ id, limit }) {
     const repoId = parseRepoId(id);
-    const repo = _repo.getRepobyId(cachedSession.repoList, repoId);
-
-    if (!repo) {
-        throw new HttpError(404, `Repository with id ${repoId} not found`);
+    if (!cachedSession.repoList) {
+        throw new HttpError(400, "Session not initialized. Call GET /user first.");
     }
 
-    await repo.loadAll();
-    const commits = await _commitStructure.formatCommitList(repo.commitList, { limit });
+    const repo = _repo.getRepobyId(cachedSession.repoList, repoId);
+    if (!repo) {
+        throw new HttpError(404, `Repository with id ${repoId} not found in session`);
+    }
+
+    const startedAt = Date.now();
+    console.log(`[repo] Loading metadata and up to ${limit} commits for ${repo.name}...`);
+
+    await repo.loadSummaryData(limit);
+    const totalCommits = Math.min(repo.commitList.length, limit);
+
+    const commits = await _commitStructure.formatCommitList(repo.commitList, {
+        limit,
+        onProgress: ({ completed, total, sha }) => {
+            writeInlineProgress(`[repo] Fetching commit details: ${completed}/${total} (${sha})`);
+        }
+    });
+
+    if (totalCommits > 0 && process.stdout.isTTY) {
+        process.stdout.write("\n");
+    }
+
+    console.log(
+        `[repo] Structured ${commits.length} commits for ${repo.name} in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
+    );
 
     return {
         repository: {
@@ -104,8 +148,9 @@ function handleError(res, err) {
         err instanceof HttpError
             ? err.status
             : err.message.includes("GEMINI_API_KEY")
-                ? 503
-                : 500;
+              ? 503
+              : 500;
+    console.error(`[error ${status}] ${err.message}`);
     return res.status(status).json({ error: err.message });
 }
 
@@ -135,17 +180,45 @@ app.get("/repo", async (req, res) => {
 
 app.get("/summary", async (req, res) => {
     try {
-        // if (cachedSession.structure == null) {
-        //     const structure = await loadRepoStructure({
-        //         id: req.query.id,
-        //         limit: parseLimit(req.query.limit)
-        //     });
+        const limit = parseLimit(req.query.limit);
+        const includeDiff = req.query.includeDiff === "true";
+        const refresh = req.query.refresh === "true";
 
-        // }
+        let structure = cachedSession.structure;
+        if (req.query.id !== undefined) {
+            const requestedId = parseRepoId(req.query.id);
+            const matchesCached =
+                !refresh &&
+                structure?.repository?.id === requestedId &&
+                (req.query.limit === undefined || structure.commits.length <= limit);
+
+            if (!matchesCached) {
+                structure = await loadRepoStructure({ id: requestedId, limit });
+                cachedSession.structure = structure;
+            }
+        } else if (!structure) {
+            throw new HttpError(
+                400,
+                "No repository structure in session. Call GET /repo?id=<repoId> first."
+            );
+        }
+
+        const commitKey = structure.commits.map((c) => c.h).join(",");
+        const summaryCacheKey = `${structure.repository.id}:${commitKey}:${includeDiff}`;
+
+        if (!refresh && cachedSession.summaries.has(summaryCacheKey)) {
+            console.log(
+                `[summary] Returning cached summary for ${structure.repository.name} (${structure.commits.length} commits)`
+            );
+            return res.status(200).json(cachedSession.summaries.get(summaryCacheKey));
+        }
+
         const summary = await summarizeRepoChanges({
-            ...cachedSession.structure,
-            options: { includeDiff: req.query.includeDiff === "true" }
+            ...structure,
+            options: { includeDiff }
         });
+
+        cachedSession.summaries.set(summaryCacheKey, summary);
         return res.status(200).json(summary);
     } catch (err) {
         return handleError(res, err);
