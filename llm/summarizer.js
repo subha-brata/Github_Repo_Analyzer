@@ -148,7 +148,11 @@ async function withRetry(fn, attempts = MAX_ATTEMPTS) {
         } catch (err) {
             lastErr = err;
             if (i === attempts - 1 || !isRetryable(err)) break;
-            await sleep(500 * 2 ** i + Math.random() * 250);
+            const delayMs = 500 * 2 ** i + Math.random() * 250;
+            console.warn(
+                `[llm] Request failed (${err.message}); retrying (${i + 1}/${attempts - 1}) in ${Math.round(delayMs)}ms...`
+            );
+            await sleep(delayMs);
         }
     }
     throw lastErr;
@@ -214,7 +218,7 @@ function prepareCommitsForPrompt(commits) {
 // Gemini calls
 // ---------------------------------------------------------------------------
 
-async function summarizeBatch(ai, model, repository, batchCommits) {
+async function summarizeBatch(ai, model, repository, batchCommits, batchIndex, totalBatches) {
     const promptPayload = JSON.stringify({
         repository,
         commits: prepareCommitsForPrompt(batchCommits)
@@ -222,7 +226,18 @@ async function summarizeBatch(ai, model, repository, batchCommits) {
 
     const cacheKey = hashKey(model, SYSTEM_INSTRUCTION, promptPayload);
     const cached = cacheGet(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+        console.log(
+            `[llm] Batch ${batchIndex + 1}/${totalBatches}: cache hit (${batchCommits.length} commits)`
+        );
+        return cached;
+    }
+
+    const payloadKb = (Buffer.byteLength(promptPayload, "utf8") / 1024).toFixed(1);
+    const batchStart = Date.now();
+    console.log(
+        `[llm] Batch ${batchIndex + 1}/${totalBatches}: sending ${batchCommits.length} commits (${payloadKb} KB) to ${model}...`
+    );
 
     const parsed = await withRetry(async () => {
         const interaction = await withTimeout(
@@ -251,12 +266,17 @@ async function summarizeBatch(ai, model, repository, batchCommits) {
         }
     });
 
+    console.log(
+        `[llm] Batch ${batchIndex + 1}/${totalBatches}: received ${parsed.commits?.length || 0} commit summaries in ${((Date.now() - batchStart) / 1000).toFixed(1)}s`
+    );
+
     cacheSet(cacheKey, parsed);
     return parsed;
 }
 
 /** Merges several batch summaries into one overall summary (cheap text-only call). */
 async function mergeOverallSummaries(ai, model, batchResults) {
+    console.log(`[llm] Merging ${batchResults.length} batch summaries into overall summary...`);
     const fallback = batchResults.map((r) => r.overallSummary).filter(Boolean).join(" ");
     try {
         const input = JSON.stringify(
@@ -327,11 +347,16 @@ export async function summarizeRepoChanges({ repository, commits, options = {} }
     const ai = createGeminiClient();
     const model = process.env.GEMINI_MODEL || DEFAULT_MODEL;
 
+    const startedAt = Date.now();
     const batches = chunk(commits, BATCH_SIZE);
     let completed = 0;
 
-    const batchResults = await mapWithConcurrency(batches, CONCURRENCY, async (batch) => {
-        const result = await summarizeBatch(ai, model, repository, batch);
+    console.log(
+        `[llm] Summarizing ${commits.length} commits for ${repository?.name || "repository"} in ${batches.length} batch(es) (model: ${model}, concurrency: ${CONCURRENCY})`
+    );
+
+    const batchResults = await mapWithConcurrency(batches, CONCURRENCY, async (batch, batchIndex) => {
+        const result = await summarizeBatch(ai, model, repository, batch, batchIndex, batches.length);
         completed += 1;
         if (typeof onProgress === "function") {
             try {
@@ -372,6 +397,10 @@ export async function summarizeRepoChanges({ repository, commits, options = {} }
         batchResults.length === 1
             ? batchResults[0].overallSummary || ""
             : await mergeOverallSummaries(ai, model, batchResults);
+
+    console.log(
+        `[llm] Summarization finished for ${repository?.name || "repository"} in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
+    );
 
     return {
         repository,

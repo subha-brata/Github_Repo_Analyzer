@@ -184,6 +184,10 @@ app.get("/summary", async (req, res) => {
         const includeDiff = req.query.includeDiff === "true";
         const refresh = req.query.refresh === "true";
 
+        console.log(
+            `[summary] Request received (id=${req.query.id ?? "session"}, limit=${limit}, includeDiff=${includeDiff}, refresh=${refresh})`
+        );
+
         let structure = cachedSession.structure;
         if (req.query.id !== undefined) {
             const requestedId = parseRepoId(req.query.id);
@@ -213,10 +217,20 @@ app.get("/summary", async (req, res) => {
             return res.status(200).json(cachedSession.summaries.get(summaryCacheKey));
         }
 
+        const startedAt = Date.now();
         const summary = await summarizeRepoChanges({
             ...structure,
-            options: { includeDiff }
+            options: {
+                includeDiff,
+                onProgress: ({ completed, total }) => {
+                    console.log(`[summary] Progress: ${completed}/${total} batch(es) completed`);
+                }
+            }
         });
+
+        console.log(
+            `[summary] Completed ${summary.repository.name} (${summary.commits.length} commits) in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`
+        );
 
         cachedSession.summaries.set(summaryCacheKey, summary);
         return res.status(200).json(summary);

@@ -63,6 +63,10 @@ const getRepoList = async (user = userObject, { token } = {}) => {
     return repoList.map((repo) => ({
         id: repo.id,
         name: repo.name,
+        fullName: repo.full_name,
+        description: repo.description,
+        language: repo.language,
+        updatedAt: repo.updated_at || repo.pushed_at,
         private: repo.private,
         repoUrl: repo.url,
         languages: repo.languages_url,
